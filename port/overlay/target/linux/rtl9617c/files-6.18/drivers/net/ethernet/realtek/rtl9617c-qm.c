@@ -202,6 +202,12 @@ int rtl_qm_rx_alloc(struct device *dev, struct rtl_qm_rx *rx)
 		rx->ring_memory = NULL;
 		goto free_payload;
 	}
+	rx->lan_dq_memory = dma_alloc_coherent(dev, RTL_DQ_LAN_BYTES, &rx->lan_dq_dma, GFP_KERNEL);
+	if (!rx->lan_dq_memory) {
+		rtl_qm_rx_free(dev, rx);
+		rx->memory = NULL;
+		return -ENOMEM;
+	}
 	/* CPU EQs publish individual buffer addresses; they need no contiguous pool. */
 	for (unsigned int pool = 0; pool < RTL_QM_PE_POOLS; pool++)
 		for (unsigned int chunk = 0; chunk < RTL_QM_PE_CHUNKS; chunk++) {
@@ -376,8 +382,8 @@ int rtl_qm_rx_start(struct rtl_qm_rx *rx, unsigned int port)
 		writel(0, ni + 0x61e8 + i * 20);
 		writel(0, ni + 0x61ec + i * 20);
 	}
-	/* Distinct EQ4/EQ5: each has 256 buffers and its own BID range. */
-	for (i = 0; i < 2; i++) {
+	static_assert(RTL9617C_WIFI_BID_END + RTL_DQ_BUFFERS <= RTL_QM_MAX_BIDS);
+	for (i = 0; i < RTL_QM_CPU_POOLS; i++) {
 		unsigned int cfg = EQ_CFG + i * 20;
 
 		writel(1, ni + cfg);
@@ -391,12 +397,12 @@ int rtl_qm_rx_start(struct rtl_qm_rx *rx, unsigned int port)
 	for (i = 0; i < RTL_QM_PE_POOLS; i++) {
 		unsigned int cfg = 0x61e8 + (RTL_QM_PE_EQ + i) * 20;
 		writel(1, ni + cfg);
-		writel(RTL_QM_PE_BUFFERS << 16 | (RTL_QM_PE_BID_START + i * RTL_QM_PE_BUFFERS), ni + cfg + 4);
+		writel(RTL_QM_PE_BUFFERS << 16 | (RTL9617C_WIFI_BID_START + i * RTL_QM_PE_BUFFERS), ni + cfg + 4);
 		writel(5 | BIT(3) | (24 << 8), ni + cfg + 8);
 		writel(0x61008060, ni + cfg + 12);
 		writel(2, ni + cfg + 16);
 	}
-	ret = rtl_qm_deepq_prepare(&dq, lower_32_bits(rx->deepq_dma));
+	ret = rtl_qm_deepq_prepare(&dq, lower_32_bits(rx->deepq_dma), lower_32_bits(rx->lan_dq_dma));
 	if (ret)
 		return ret;
 	writel(EQ_ID | ((EQ_ID + 1) << 4), ni + EQ_PROFILE);
@@ -484,7 +490,7 @@ int rtl_qm_rx_start(struct rtl_qm_rx *rx, unsigned int port)
 	/* Stock aal_l3_te_init starts CB scanning after credit initialization. */
 	writel(readl(ni + CB_CTRL) | BIT(31), ni + CB_CTRL);
 	/* The CB conditions only govern admission when L3 tail-drop is enabled. */
-	writel(readl(ni + 0x9004) | BIT(2), ni + 0x9004);
+	writel(readl(ni + 0x9004) | BIT(2) | BIT(1), ni + 0x9004);
 	/* CRC is stripped by QM; CPU0 dequeue and normal NI input are enabled. */
 	/* Keep the reset EPP wait setting, as the vendor RMW sequence does. */
 	writel(0x8462ff01, ni + ES_CTRL);
@@ -514,17 +520,25 @@ void rtl_qm_rx_free(struct device *dev, struct rtl_qm_rx *rx)
 			if (rx->wifi_memory[pool][chunk])
 				dma_free_coherent(dev, rtl_qm_wifi_chunk_bytes(chunk),
 					rx->wifi_memory[pool][chunk], rx->wifi_dma[pool][chunk]);
+	if (rx->lan_dq_memory)
+		dma_free_coherent(dev, RTL_DQ_LAN_BYTES, rx->lan_dq_memory, rx->lan_dq_dma);
 	dma_free_coherent(dev, RTL_DQ_MEMORY_BYTES, rx->deepq_memory, rx->deepq_dma);
 	dma_free_noncoherent(dev, RTL_QM_RING_BYTES * RTL_QM_VOQS, rx->ring_memory, rx->ring_dma, DMA_FROM_DEVICE);
 	dma_free_noncoherent(dev, RTL_QM_MEMORY_BYTES, rx->memory, rx->memory_dma, DMA_FROM_DEVICE);
 }
 
-static void rtl_qm_rx_retire(struct rtl_qm_rx *rx, unsigned int cos,
-	u32 command, bool refill)
+static void rtl_qm_rx_retire_flush(struct rtl_qm_rx *rx, unsigned int cos)
 {
-	rx->read[cos] = (rx->read[cos] + RTL_QM_COMMAND_BYTES) & (RTL_QM_RING_BYTES - 1);
 	mb();
 	writel(rx->read[cos], rx->ni + EPP_READ + cos * 4);
+}
+
+static void rtl_qm_rx_retire(struct rtl_qm_rx *rx, unsigned int cos,
+	u32 command, bool refill, unsigned int *retired)
+{
+	rx->read[cos] = (rx->read[cos] + RTL_QM_COMMAND_BYTES) & (RTL_QM_RING_BYTES - 1);
+	if (!(++(*retired) & 15))
+		rtl_qm_rx_retire_flush(rx, cos);
 	if (refill) {
 		/* CPU only reads this DMA_FROM_DEVICE buffer and delivers a copy.
 		 * No device sync is needed on reuse (dma-api-howto); the next
@@ -547,6 +561,7 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 		/* Stock ca_ni_rx_napi consumes only the published pointer interval.
 		 * Queue status can precede DDR publication and does not republish EPPs. */
 		unsigned int wr = readl(rx->ni + EPP_WRITE + cos * 4) & 0xffffff;
+		unsigned int retired = 0;
 
 		/* Only published commands are CPU-owned. The ring is CPU read-only
 		 * after startup; invalidate again for each newly sampled interval,
@@ -569,7 +584,7 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 			unsigned int read = rx->read[cos];
 			void *entry = rx->ring_memory + cos * RTL_QM_RING_BYTES + read;
 			u32 command, length_word, address, offset, h0, h1;
-			unsigned int length, header;
+			unsigned int length, header, span;
 			u64 copied = 0;
 			struct sk_buff *skb;
 			struct net_device *input;
@@ -595,10 +610,10 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 				goto consume;
 			}
 			refill_buffer = true;
-			/* EPP publishes device ownership completion; invalidate only this
-			 * payload buffer before reading it through the CPU's cached map. */
-			dma_sync_single_for_cpu(rx->device, rx->memory_dma + offset,
-				RTL_QM_BUFFER_BYTES, DMA_FROM_DEVICE);
+			/* The EPP publishes ownership. Read the internal header before
+			 * invalidating the rest of the frame's cache lines. */
+			dma_sync_single_range_for_cpu(rx->device, rx->memory_dma,
+				offset + RTL_QM_HEADROOM, L1_CACHE_BYTES, DMA_FROM_DEVICE);
 			h0 = get_unaligned_be32(rx->memory + offset + RTL_QM_HEADROOM);
 			h1 = get_unaligned_be32(rx->memory + offset + RTL_QM_HEADROOM + 4);
 			rx->last_header[0] = h0;
@@ -620,6 +635,11 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 				dev->stats.rx_errors++;
 				goto consume;
 			}
+			span = ALIGN(header + length, L1_CACHE_BYTES);
+			if (span > L1_CACHE_BYTES)
+				dma_sync_single_range_for_cpu(rx->device, rx->memory_dma,
+					offset + RTL_QM_HEADROOM + L1_CACHE_BYTES,
+					span - L1_CACHE_BYTES, DMA_FROM_DEVICE);
 			/* Warm only validated, CPU-owned bytes while allocating the skb. */
 			for (unsigned int i = 0; i < length; i += L1_CACHE_BYTES)
 				prefetch(rx->memory + offset + RTL_QM_HEADROOM + header + i);
@@ -642,7 +662,7 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 			}
 			/* Packet bytes and metadata are private now. Return the EPP
 			 * credit before GRO or endpoint callbacks can hold up the poll. */
-			rtl_qm_rx_retire(rx, cos, command, refill_buffer);
+			rtl_qm_rx_retire(rx, cos, command, refill_buffer, &retired);
 			if (wifi_id) {
 				struct rtl9617c_ni_wifi_endpoint *endpoint;
 				rcu_read_lock();
@@ -705,8 +725,10 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 			rcu_read_unlock();
 			continue;
 consume:
-			rtl_qm_rx_retire(rx, cos, command, refill_buffer);
+			rtl_qm_rx_retire(rx, cos, command, refill_buffer, &retired);
 		}
+		if (retired & 15)
+			rtl_qm_rx_retire_flush(rx, cos);
 	}
 	/* Every EPP is retired before its BID can return to hardware. */
 	rtl_qm_refill_drain(&rx->refill, rx, rtl_qm_try_push, NAPI_POLL_WEIGHT);

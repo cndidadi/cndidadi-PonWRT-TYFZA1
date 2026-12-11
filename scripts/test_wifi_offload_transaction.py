@@ -43,7 +43,9 @@ typedef uint8_t u8;typedef uint32_t u32;
 #define GFP_KERNEL 0
 #define BIT(n) (1U<<(n))
 #define IEEE80211_NUM_TIDS 16
+#define RTL_AX_NI_TX_ACTIVITY 0x1c000
 #define HZ 100
+#define GENMASK(h,l) ((~0U << (l)) & (~0U >> (31-(h))))
 #define RTL_AX_SECURITY_ENTRIES 128
 #define RTL_AX_H2C_DATA 1
 #define RTL_AX_CLIENT_MACID 1
@@ -79,22 +81,37 @@ struct wireless_dev;
 struct net_device {unsigned references;struct wireless_dev *ieee80211_ptr;};
 struct rtl_fe_port {struct list_head list;struct net_device *netdev;unsigned wifi_id,destination;bool retired;};
 struct rtl_fe_wifi_peer {struct list_head list;struct rtl_fe_port *port;u8 address[6];unsigned destination;};
-struct rtl_fe_flow {struct list_head list;struct rtl_fe_port *output;u8 destination[6];unsigned hash_index,crc16;bool installed,deleting;};
-struct rtl_fe {struct list_head ports,flows,wifi_peers;int lock;void *memory;};
+struct rtl_fe_bridge;
+struct rtl_fe_flow {struct list_head list;struct rtl_fe_port *input,*output;u8 destination[6],ethernet_source[6];unsigned hash_index,crc16;bool installed,deleting,learned;};
+struct rtl_fe {struct list_head ports,flows,wifi_peers;int lock;void *memory;struct rtl_fe_bridge *bridge;};
+static void fe_bridge_invalidate_pending(struct rtl_fe_bridge *bridge){assert(!bridge);}
+static int fe_delete(struct rtl_fe *fe,struct rtl_fe_flow *flow){assert(!"ordinary FE routes must not be deleted");return -EOPNOTSUPP;}
 struct rtl_dq_io {struct rtl_fe *fe;};
 struct wiphy {int unused;};struct work_struct {int unused;};struct wiphy_work {int unused;};
 struct wiphy_delayed_work {struct wiphy_work work;};
 struct ieee80211_hw {struct wiphy *wiphy;};
-struct rtl_ax_station {unsigned macid;};struct ieee80211_sta {struct rtl_ax_station drv_priv[1];};
+struct rtl_ax_station {unsigned macid;unsigned long ba_retry[8];u32 ba_ni_seen[6];};
+struct ieee80211_sta {struct rtl_ax_station drv_priv[1];bool wme;
+ struct {struct {bool ht_supported;}ht_cap;struct {bool vht_supported;}vht_cap;struct {bool has_he;}he_cap;}deflink;};
+static unsigned long jiffies;
+static struct ieee80211_sta *observed_sta;
+static unsigned ba_requests;
+#define time_after_eq(a,b) ((long)((a)-(b))>=0)
+static void rcu_read_lock(void) {}
+static void rcu_read_unlock(void) {}
+static struct ieee80211_sta *ieee80211_find_sta_by_ifaddr(void *hw,const u8 *peer,const u8 *self)
+{ (void)hw;(void)peer;(void)self;return observed_sta; }
+static int ieee80211_start_tx_ba_session(struct ieee80211_sta *sta,unsigned tid,unsigned timeout)
+{ assert(sta==observed_sta && tid==1 && !timeout);ba_requests++;return 0; }
 enum {IEEE80211_AMPDU_TX_STOP_CONT,IEEE80211_AMPDU_TX_STOP_FLUSH,IEEE80211_AMPDU_TX_STOP_FLUSH_CONT};
 struct ieee80211_ampdu_params {struct ieee80211_sta *sta;unsigned action,tid;};
-struct wireless_dev {struct net_device *netdev;int iftype;bool use_4addr;};struct ieee80211_vif {struct wireless_dev wdev;int type;};
-struct rtl_ax_tx {int lock;bool pe_active,peer_offloaded[128],peer_authorized[128];unsigned occupied,ni_reports,ni_failed;
+struct wireless_dev {struct net_device *netdev;int iftype;bool use_4addr;};struct ieee80211_vif {struct wireless_dev wdev;int type;u8 addr[6];};
+struct rtl_ax_tx {int lock;bool running,pe_active,peer_offloaded[128],peer_authorized[128];unsigned occupied,ni_reports,ni_failed;
  struct {void *memory;}pe;void *rx,*pdev;
- struct {bool active,retire_quiescing,route_peers[128];u8 retire_macid;unsigned cpu,route_macid,route_tim[128];struct net_device *route_dev;struct work_struct ps_work;}ni;};
+ struct {bool active,retire_quiescing,retire_keep_rx,route_peers[128];u8 retire_macid;unsigned cpu,route_macid,route_tim[128];struct net_device *route_dev;struct work_struct ps_work;}ni;};
 struct rtl_ax_ap {struct rtl_ax_tx *tx;struct ieee80211_hw *hw;struct ieee80211_vif *ap_vif,*sta_vif;bool sta_associated,sta_4addr;int scan_offload_result;
  struct wiphy_work offload_work;struct wiphy_delayed_work cleanup_work;bool scanning,ap_started,monitor_started,offload_retry,peer_authorized[128];
- struct rtl_ax_security_role {unsigned valid,tx_keyid,cam[6];}security_roles[128];struct {unsigned aggregation[16],stopping,flushing;u8 address[6];}tx_ba[128];
+ struct rtl_ax_security_role {unsigned valid,tx_keyid,cam[6];}security_roles[128];struct {unsigned aggregation[16],stopping,flushing,short_wd_window;u8 address[6];bool short_wd;}tx_ba[128];
  unsigned security_unlink[128];bool ra_registered[128];
  struct {bool deleting;unsigned macid;}rx_ba[8];struct {bool pending;}retired_stations[128];int offload_result;unsigned offload_started,chip;};
 static struct rtl_ax_ap *active_radio;
@@ -164,6 +181,8 @@ int main(void){
    memcpy(flows[i].destination,mac,6);list_add_tail(&flows[i].list,&fe.flows);ages[i]=1;rtl_fe_action_set(actions[i],RTL_FE_MCGID,16);}
   memcpy(memory+0xe408,mac,6);put_unaligned_le32(1<<16,memory+0xd020+16);
   tx.peer_authorized[1]=radio.peer_authorized[1]=true;radio.tx_ba[1].aggregation[0]=64;radio.security_roles[1].valid=1;
+  /* Another authorized peer still has an old TX template after rekey. */
+  tx.peer_authorized[2]=true;put_unaligned_le32(1<<16,memory+0xd000+2*32+16);
   if(client){
    radio.scanning=true;rtl_ax_offload_work(&wiphy,&radio.offload_work);
    assert(!tx.ni.route_peers[1]&&!get_unaligned_le32(memory+0x11a04));radio.scanning=false;
@@ -175,6 +194,7 @@ int main(void){
   assert(radio.offload_result==-ETIMEDOUT && radio.offload_retry && timers==1);
   assert(tx.ni.route_peers[1] && !tx.peer_offloaded[1] && get_unaligned_le32(memory+0x11a04)==1);
   assert(fe_wifi_peer(&fe,&port,mac)->destination==19 && dev.references==1);
+  assert(!tx.ni.route_peers[2]&&!get_unaligned_le32(memory+0x11a08));
   if(failure==3)assert(ages[0]==1 && ((actions[0][0]>>8)&1023)==19);
   if(cancel==2){
    struct ieee80211_sta sta={.drv_priv={{1}}};struct ieee80211_ampdu_params params={.sta=&sta,.tid=1,.action=IEEE80211_AMPDU_TX_STOP_CONT};
@@ -212,6 +232,39 @@ int main(void){
   assert(tx.peer_offloaded[1]==(cancel!=1) && get_unaligned_le32(memory+0x11a04)==(cancel!=1));
   if(cancel!=1){rtl_ax_tx_peer_authorized(&tx,1,false);assert(!rtl_ax_tx_ni_retire_peer(&tx,1));assert(!dev.references);}
  }
+ {
+  u8 memory[0x20000]={};
+  struct rtl_ax_tx tx={.pe_active=true,.pe={memory}};
+  struct wiphy wiphy={};struct ieee80211_hw hw={&wiphy};struct ieee80211_vif vif={};
+  struct rtl_ax_ap radio={.tx=&tx,.hw=&hw,.ap_vif=&vif,.ap_started=true,.monitor_started=true};
+  struct ieee80211_sta sta={.wme=true,.deflink.he_cap.has_he=true,.drv_priv={{.macid=1}}};
+  u8 *counter=memory+RTL_AX_NI_TX_ACTIVITY+(8+1)*4;
+
+  observed_sta=&sta;active_radio=&radio;active_tx=&tx;radio.peer_authorized[1]=true;
+  put_unaligned_le32(99,counter);
+  sta.drv_priv[0].ba_ni_seen[1]=99;
+  rtl_ax_offload_work(&wiphy,&radio.offload_work);
+  assert(!ba_requests);
+  put_unaligned_le32(100,counter);
+  rtl_ax_offload_work(&wiphy,&radio.offload_work);
+  assert(ba_requests==1);
+  put_unaligned_le32(101,counter);
+  rtl_ax_offload_work(&wiphy,&radio.offload_work);
+  assert(ba_requests==1);
+  jiffies+=HZ;
+  rtl_ax_offload_work(&wiphy,&radio.offload_work);
+  assert(ba_requests==1);
+  radio.tx_ba[1].aggregation[1]=64;
+  put_unaligned_le32(102,counter);
+  struct ieee80211_ampdu_params params={.sta=&sta,.tid=1,.action=IEEE80211_AMPDU_TX_STOP_CONT};
+  assert(!rtl_ax_ampdu_action(&hw,&vif,&params) && !radio.tx_ba[1].stopping);
+  rtl_ax_offload_work(&wiphy,&radio.offload_work);
+  assert(ba_requests==1);
+  put_unaligned_le32(103,counter);
+  rtl_ax_offload_work(&wiphy,&radio.offload_work);
+  assert(ba_requests==2);
+  puts("Fresh NI traffic reopens BA; historical, throttled and aggregated traffic do not restart it");
+ }
  puts("FE transaction: initial/existing NI, four partial failures, prepared admission, scheduled retry and cancellation/withdrawal passed.");
 }
 '''
@@ -226,11 +279,11 @@ static int rtl9617c_wifi_peer_route(struct net_device *dev,const u8 *mac,unsigne
  if(route)assert(active_tx->ni.route_peers[1]);
  return rtl_fe_wifi_peer_route(active_fe,dev,mac,route);}
 '''
-code += function(ni, 'rtl_ax_tx_ni_route') + function(ni, 'rtl_ax_tx_ni_peer') + function(ni, 'rtl_ax_tx_ni_cleanup') + function(ni, 'ni_retire_peer') + function(ni, 'rtl_ax_tx_ni_retire_peer') + function(ni, 'rtl_ax_tx_ni_retire_ba')
-code += function(tx, 'rtl_ax_tx_peer_authorized')
+code += function(ni, 'ni_runtime_pause') + function(ni, 'rtl_ax_tx_ni_route') + function(ni, 'rtl_ax_tx_ni_peer') + function(ni, 'rtl_ax_tx_ni_cleanup') + function(ni, 'ni_retire_peer') + function(ni, 'rtl_ax_tx_ni_retire_peer') + function(ni, 'rtl_ax_tx_ni_retire_ba')
+code += function(tx, 'rtl_ax_tx_ni_activity') + function(tx, 'rtl_ax_tx_peer_authorized')
 if 'bool rtl_ax_tx_peer_security(' in tx:
     code += function(tx, 'rtl_ax_tx_peer_security')
-code += function(monitor, 'rtl_ax_offload_ready') + function(monitor, 'rtl_ax_tx_ba_finish')
+code += function(monitor, 'rtl_ax_offload_ready') + function(monitor, 'rtl_ax_ba_cmac') + function(monitor, 'rtl_ax_tx_ba_finish')
 action = function(monitor, 'rtl_ax_ampdu_action')
 prefix = action[:action.index('\tswitch (params->action)')]
 stop = action[action.index('\tcase IEEE80211_AMPDU_TX_STOP_CONT:'):action.index('\tcase IEEE80211_AMPDU_RX_START:')]

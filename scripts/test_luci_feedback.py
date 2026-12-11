@@ -22,6 +22,8 @@ with tempfile.TemporaryDirectory(prefix='luci-feedback-') as directory:
     subprocess.run(['git', 'init', '-q', str(luci)], check=True)
     for _ in range(2):
         subprocess.run(['sh', str(root / 'port/scripts/apply-luci-patches.sh'), str(work)], check=True)
+    subprocess.run(['node', str(root / 'scripts/test_immortalwrt_ui.js'), str(luci /
+        'applications/luci-app-package-manager/htdocs/luci-static/resources/view/package-manager.js')], check=True)
     wireless = (luci / 'modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js').read_text()
     for path in paths:
         if path.endswith('.js'):
@@ -32,11 +34,13 @@ with tempfile.TemporaryDirectory(prefix='luci-feedback-') as directory:
     guard = wireless[start:wireless.index('\n}', start) + 2]
     test = r'''
 const assert = require('assert');
-const uci = {get: (config, name, key) => name == 'builtin' ? 'soc/native' : 'usb/radio'};
-const L = {hasSystemFeature: (feature, path) => path == 'soc/native' ? true : undefined};
+const physical = 'platform/soc/f4326000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0';
+const uci = {get: (config, name, key) => ({builtin: physical, normalized: physical.slice(9), usb: 'platform/soc/usb/1-1'})[name]};
+const L = {hasSystemFeature: (feature, path) => JSON.parse(process.argv[1])[feature]?.[path]};
 '''
     test += guard + r'''
 assert(isSingleRoleRadio('builtin'));
+assert(isSingleRoleRadio('normalized'));
 assert(!isSingleRoleRadio('usb'));
 const results = [
  {signal:-70,quality:70,channel:1,bssid:'a'},
@@ -52,7 +56,6 @@ const results = [
 assert.deepEqual(results.map(r=>r.bssid), ['b','c','a','unknown-zero',
  'unknown-sentinel','unknown-missing','unknown-nan']);
 '''
-    subprocess.run(['node', '-e', test], check=True)
     assert "'disabled': isSingleRoleRadio" not in wireless
     for method in ['handleJoin', 'handleJoinConfirm']:
         chunk = wireless[wireless.index('s.' + method + ' ='):].split('\n\t\t};',1)[0]
@@ -63,30 +66,41 @@ assert.deepEqual(results.map(r=>r.bssid), ['b','c','a','unknown-zero',
         assert "if (!singleRole) mode.value('" + mode + "'" in wireless
     assert "replace.default = '1';\n\t\t\t\treplace.readonly = true;" in wireless
     header = (luci / 'modules/luci-base/ucode/template/header.ut').read_text()
-    assert '-tyfza1-r4' in header
+    assert '-tyfza1-r6' in header
+    network_js = (luci / 'modules/luci-base/htdocs/luci-static/resources/network.js').read_text()
+    channel_js = (luci / 'modules/luci-mod-status/htdocs/luci-static/resources/view/status/channel_analysis.js').read_text()
+    base_po = (luci / 'modules/luci-base/po/zh_Hans/base.po').read_text()
+    for text in (network_js, wireless, channel_js, base_po):
+        for forbidden in ('scan_pause', 'Pause hotspot and scan', 'radar detection', '暂停热点'):
+            assert forbidden not in text, f'Unexpected prompt {forbidden!r}'
     backend = (luci / 'modules/luci-base/root/usr/share/rpcd/ucode/luci').read_text()
     start = backend.index('result.wifi_single_role = {};')
-    capability = backend[start:backend.index('const wifi_features', start)]
+    capability = backend[start:backend.index("if (access('/usr/sbin/hostapd'))", start)]
     ucode_test = r'''
 import { basename } from 'fs';
 let paths = {
- '/sys/class/ieee80211/phy0': '/sys/devices/platform/soc/4f0000000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0',
+ '/sys/class/ieee80211/phy0': '/sys/devices/platform/soc/f4326000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0',
  '/sys/class/ieee80211/phy1': '/sys/devices/pci0001:00/0001:01:00.0',
  '/sys/class/ieee80211/phy2': '/sys/devices/platform/soc/usb/1-1',
  '/sys/class/ieee80211/phy3': null,
  '/sys/class/ieee80211/phy4': '/outside/devices/radio'
 };
 function glob(pattern) { return keys(paths); }
-function readlink(path) { return index(path, '/phy2/') >= 0 ? '/drivers/other' : '/drivers/rtl_ax_ap'; }
+function readlink(path) {
+ if (index(path, '/sys/devices/') == 0)
+  return path == paths['/sys/class/ieee80211/phy0'] + '/driver' ? '/drivers/rtl_ax_ap' : null;
+ return index(path, '/phy2/') >= 0 ? '/drivers/other' : '/drivers/rtl_ax_ap';
+}
 function realpath(path) { return paths[replace(path, /\/device$/, '')]; }
 let result = {};
 ''' + capability + r'''
-if (length(result.wifi_single_role) != 2 ||
-    result.wifi_single_role['soc/4f0000000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0'] != true ||
-    result.wifi_single_role['pci0001:00/0001:01:00.0'] != true)
+if (result.wifi_single_role['pci0001:00/0001:01:00.0'] != true ||
+    result.wifi_single_role['soc/usb/1-1'] || result.wifi_single_role['/outside/devices/radio'])
  die('Incorrect single-role radio paths\n');
+print(sprintf('%J', result));
 '''
-    subprocess.run([str(tree / 'staging_dir/hostpkg/bin/ucode'),
-                    '-e', ucode_test], check=True)
+    features = subprocess.check_output([str(tree / 'staging_dir/hostpkg/bin/ucode'),
+                                        '-e', ucode_test], text=True)
+    subprocess.run(['node', '-e', test, features], check=True)
     print('PASS: full patch series applies twice; JS syntax, saturated-quality RSSI sort, '
           'unknown signals, backend device paths, per-radio guard and resource cache version')

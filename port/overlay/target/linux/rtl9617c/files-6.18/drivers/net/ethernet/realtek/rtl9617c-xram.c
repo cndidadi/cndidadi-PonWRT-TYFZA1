@@ -21,6 +21,7 @@
 #include <linux/of_mdio.h>
 #include <linux/of_net.h>
 #include <linux/phy.h>
+#include <linux/if_vlan.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/rcupdate.h>
@@ -92,6 +93,7 @@ struct rtl_xram {
 	spinlock_t tx_lock;
 	spinlock_t rx_lock;
 	struct mutex mib_lock;
+	struct mutex shaper_lock;
 	struct delayed_work mib_work;
 	unsigned long long mib_total[5][RTL_NI_MIB_COUNTERS];
 	bool rx_active;
@@ -299,6 +301,21 @@ static void rtl_adjust_link(struct net_device *dev)
 			}
 			lan->shared->sgmii_speed = phy->speed;
 		}
+		if (lan->shared->qm_rx) {
+			struct rtl_xram *priv = lan->shared;
+			const struct rtl_dq_io io = {priv, rtl_mib_read, rtl_mib_write, rtl_mib_indirect};
+			int ret;
+
+			mutex_lock(&priv->shaper_lock);
+			ret = phy->speed > 0 ? rtl_qm_lan_dq_rate(&io, lan->port, phy->speed,
+				dev->max_mtu + ETH_HLEN + 2 * VLAN_HLEN + ETH_FCS_LEN) : -EINVAL;
+			mutex_unlock(&priv->shaper_lock);
+			if (ret) {
+				netdev_err(dev, "LAN dequeue rate %d failed: %d\n", phy->speed, ret);
+				phy_error(phy);
+				return;
+			}
+		}
 	}
 	phy_print_status(dev->phydev);
 }
@@ -328,7 +345,7 @@ static int rtl_poll(struct napi_struct *napi, int budget)
 		/* Completion can deliver GRO packets; keep IRQs enabled for the stack. */
 		if (packets < budget && napi_complete_done(napi, packets)) {
 			spin_lock_irqsave(&priv->rx_lock, flags);
-			if (priv->rx_active)
+			if (priv->rx_active && !napi_is_scheduled(napi))
 				rtl_update(priv, 0x6110, 0xff, 0xff);
 			spin_unlock_irqrestore(&priv->rx_lock, flags);
 		}
@@ -428,9 +445,15 @@ static enum hrtimer_restart rtl_timer(struct hrtimer *timer)
 static irqreturn_t rtl_rx_irq(int irq, void *data)
 {
 	struct rtl_xram *priv = data;
+	unsigned long flags;
+	bool schedule;
 
+	spin_lock_irqsave(&priv->rx_lock, flags);
+	schedule = priv->rx_active && napi_schedule_prep(&priv->napi);
 	rtl_update(priv, 0x6110, 0xff, 0);
-	napi_schedule_irqoff(&priv->napi);
+	spin_unlock_irqrestore(&priv->rx_lock, flags);
+	if (schedule)
+		__napi_schedule_irqoff(&priv->napi);
 	return IRQ_HANDLED;
 }
 
@@ -1290,6 +1313,7 @@ static int rtl_probe(struct platform_device *pdev)
 	spin_lock_init(&priv->tx_lock);
 	spin_lock_init(&priv->rx_lock);
 	mutex_init(&priv->mib_lock);
+	mutex_init(&priv->shaper_lock);
 	init_completion(&priv->lan4_ready);
 	INIT_DELAYED_WORK(&priv->mib_work, rtl_mib_work);
 	netif_napi_add(netdev, &priv->napi, rtl_poll);

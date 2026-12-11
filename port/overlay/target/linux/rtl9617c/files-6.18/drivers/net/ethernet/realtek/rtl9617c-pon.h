@@ -12,6 +12,7 @@
 #include "rtl9617c-mpcp-backoff.h"
 #include "rtl9617c-pon-path.h"
 #include "rtl9617c-xgtc-recovery.h"
+#include "rtl9617c-xgpon-hw.h"
 
 struct rtl_itu_path_state {
 	struct rcu_head rcu;
@@ -67,6 +68,10 @@ struct rtl9617c_pon {
 	bool xgpon_recover;
 	bool xgpon_watchdog_armed, xgpon_restore_pending;
 	bool xgpon_rogue_pending;
+	bool xgpon_restart_pending;
+	struct rtl_xgpon_mac_saved *xgpon_restart_saved;
+	bool xgpon_restart_control_valid;
+	u32 xgpon_restart_mac, xgpon_restart_burst;
 	u32 xgpon_rogue_last_ms, xgpon_rogue_count[2];
 	unsigned long xgpon_health_at, xgpon_restore_at;
 	u32 xgpon_health_state, xgpon_health_grants, xgpon_health_matches, xgpon_health_no_grants;
@@ -113,7 +118,7 @@ struct rtl9617c_pon {
 	u16 epon_tx_action;
 	unsigned long epon_tx_until;
 	int epon_tx_error;
-	u32 epon_holdover_enabled, epon_holdover_pending, epon_holdover_active;
+	u32 epon_holdover_enabled, epon_offline_pending, epon_holdover_active;
 	u16 epon_holdover_ms[32];
 	unsigned long epon_holdover_start[32];
 	int epon_holdover_error;
@@ -121,6 +126,7 @@ struct rtl9617c_pon {
 	int epon_llid_cleanup_error;
 	u8 epon_sla[8][88], epon_sla_length[8];
 	bool pdc_configured;
+	bool pdc_to_fe; /* EPON business destination, independent of NI teardown. */
 	int pdc_error;
 	bool puc_configured;
 	int puc_error;
@@ -166,6 +172,7 @@ struct rtl9617c_pon {
 	u64 xgpon_deactivations;
 	u64 xgpon_irq_count;
 	int xgpon_activation_error;
+	struct rtl_xgpon_omcc_aes xgpon_aes;
 	struct crypto_shash *omci_cmac, *omci_kdf;
 	spinlock_t omci_key_lock;
 	u8 xgpon_kek[16], xgpon_ploam_ik[16], xgpon_encrypted_key[2][16], xgpon_key_name[2][16];

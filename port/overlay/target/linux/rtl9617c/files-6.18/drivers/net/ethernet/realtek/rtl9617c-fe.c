@@ -33,6 +33,7 @@
 struct rtl_fe_bridge;
 static struct rtl_fe_bridge *fe_bridge_start(struct rtl_fe *fe);
 static void fe_bridge_stop(struct rtl_fe_bridge *bridge);
+static void fe_bridge_invalidate_pending(struct rtl_fe_bridge *bridge);
 
 #define FE_INTERFACES 64
 #define FE_COUNTERS 32
@@ -939,7 +940,7 @@ static int fe_delete(struct rtl_fe *fe,struct rtl_fe_flow *flow)
 retry:
  /* Keep the cookie reserved until every hardware owner is released. */
  if(list_empty(&flow->retry))list_add_tail(&flow->retry,&fe->retries);
- mod_delayed_work(system_wq,&fe->cleanup_work,HZ);
+ queue_delayed_work(system_wq,&fe->cleanup_work,HZ);
  return ret;
 }
 static void fe_cleanup_work(struct work_struct *work)
@@ -1096,29 +1097,27 @@ static int fe_block_callback(enum tc_setup_type type,void *data,void *private)
  struct rtl_fe_port *port=private;
  struct rtl_fe *fe=port->fe;
  struct flow_cls_offload *cls=data;
- struct rtl_fe_flow *flow,*next;
+ struct rtl_fe_flow *flow;
  int ret;
 
  if(type!=TC_SETUP_CLSFLOWER || cls->common.chain_index)return -EOPNOTSUPP;
  mutex_lock(&fe->lock);
- list_for_each_entry_safe(flow,next,&fe->retries,retry) {
-  ret=fe_delete(fe,flow);
-  if(ret)goto unlock;
- }
  flow=fe_flow(fe,cls->cookie);
  switch(cls->command) {
- case FLOW_CLS_REPLACE:ret=fe_replace(port,cls);break;
+ case FLOW_CLS_REPLACE:
+  ret=list_empty(&fe->retries)?fe_replace(port,cls):-EAGAIN;
+  break;
  case FLOW_CLS_DESTROY:
-  ret=flow && flow->input==port?fe_delete(fe,flow):-ENOENT;
+  if(!flow || flow->input!=port)ret=-ENOENT;
+  else ret=flow->deleting?-EAGAIN:fe_delete(fe,flow);
   break;
  case FLOW_CLS_STATS:
-  ret=flow && flow->input==port?fe_stats(fe,flow,cls):-ENOENT;
+  ret=flow && flow->input==port && !flow->deleting?fe_stats(fe,flow,cls):-ENOENT;
   break;
  default:ret=-EOPNOTSUPP;
  }
  if(ret && ret!=-EOPNOTSUPP && ret!=-ENOENT && ret!=-EEXIST)fe->misses++;
  fe_collect_ports(fe);
-unlock:
  mutex_unlock(&fe->lock);
  return ret;
 }
@@ -1312,7 +1311,7 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe,struct net_device *netdev,const u8 
 {
  struct rtl_fe_port *port;
  struct rtl_fe_wifi_peer *peer;
- struct rtl_fe_flow *flow;
+ struct rtl_fe_flow *flow,*next;
  struct rtl_dq_io io=fe_io(fe);
  int ret=0;
 
@@ -1327,8 +1326,18 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe,struct net_device *netdev,const u8 
   list_add_tail(&peer->list,&fe->wifi_peers);
  }
  if(destination)peer->destination=destination;
- list_for_each_entry(flow,&fe->flows,list) {
+ if(!destination && peer) {
+  list_del(&peer->list);kfree(peer);
+  fe_bridge_invalidate_pending(fe->bridge);
+ }
+ list_for_each_entry_safe(flow,next,&fe->flows,list) {
   u32 *action;
+  if(!destination && flow->learned && flow->input==port && flow->output==port &&
+     (ether_addr_equal(flow->ethernet_source,address) || ether_addr_equal(flow->destination,address))) {
+   ret=fe_delete(fe,flow);
+   if(ret)goto unlock;
+   continue;
+  }
   if(!flow->installed || flow->deleting || flow->output!=port ||
      (!fe_wifi_client(port) && !ether_addr_equal(flow->destination,address)))continue;
   /* Withdraw both lookup locations before changing an in-flight flow's output. */
@@ -1342,7 +1351,6 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe,struct net_device *netdev,const u8 
   ret=rtl_fe_main_age(&io,flow->hash_index,1);
   if(ret)goto unlock;
  }
- if(!destination && peer){list_del(&peer->list);kfree(peer);}
 unlock:
  mutex_unlock(&fe->lock);
  return ret;

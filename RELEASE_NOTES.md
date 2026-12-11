@@ -1,3 +1,67 @@
+## v0.9.1-beta
+
+- 固件预装 `kmod-dummy`、`ip-full` 和 `dnsmasq-full`，支持创建 dummy 网络接口，并提供完整的 iproute2 和 dnsmasq 功能。
+- 改善 CPU2 发送本机 UDP 时的 5 GHz 下行吞吐，将网桥发送批次与无线描述符处理分配到不同 CPU。此前同机两轮对照的平均实收从 1.55 提升到 1.90 Gbit/s。
+- 修复邻居变化时已复制的 UDP 数据报丢失、无线换钥失败时旧密钥槽被清空、AP 扫描撤回失败仍停止队列，以及休眠终端在缓存压力下无法接收新优先级首帧的问题。
+- 改进 PE 上行封装报文处理、EPON 光链路重同步和 XGTC OMCC 密钥更新重试。
+- 5 GHz HE160 单流下行实测，TYFZA1 向 Mac 发送，接收端统计 25 秒。UDP 固定 CPU1 为 1,965.80 Mbps，固定 CPU2 为 1,979.01 Mbps，TCP 固定 CPU1 为 1,757.39 Mbps。
+- 同一 AP 下的客户端使用硬件转发时，桥端口隔离、VLAN 或过滤策略变更会撤回相应的硬件流。
+- 更新 PE 接收背压、发送完成回报和 scatter DMA 回归测试。
+
+## v0.9.0-beta
+
+本版重点是 5 GHz Wi-Fi 6：在 160 MHz 频宽下，单流 20 秒实测 TCP 最高 **1766.2 Mbps**、UDP 最高 **1985.5 Mbps**。此外，LuCI 新增 MACVLAN 配置支持，IPTV 可使用运营商分配的多个组播通道。
+
+**CPU 频率：** 首次安装或清空配置后使用原厂的 **1000 MHz**；保留配置升级沿用已有频率。可在 LuCI「系统 → CPU 频率」手动选择其他档位。
+
+### 新增功能
+
+- **MACVLAN**：在 LuCI「网络 → 接口 → 设备」选择「MAC VLAN」，即可在同一父接口上创建具有独立 MAC 地址的虚拟接口并选择工作模式。命令行也可通过 `ip link` 配置。
+- **SFTP 文件传输**：固件内置 SFTP 服务端，使用现有 SSH 账号即可上传固件或下载备份。
+- **内核工具支持**：启用内核 BTF 和性能事件，内置 `kmod-veth` 与 `kmod-sched-bpf` 模块。
+
+### Wi-Fi 性能与稳定性
+
+- 调整 5 GHz HE160 的发送聚合与队列调度，减少大流量上传时的反向发包开销，改善多台客户端同时传输时尾包等待过长的问题。
+- 修复无线驱动暂停失败后停止发包的问题；修正共享数据页和 A-MSDU 聚合包在校验和处理后的报文布局。
+- 修复 LuCI 加入上级 Wi-Fi 时未识别已有射频配置、导致原 AP 仍占用同一射频的问题。
+- 改进驱动对信号强度（RSSI）和频偏（CFO）的采样；发送路径保留 UDP 时间戳和独立请求 ID。
+
+### 光口、IPTV 与转发
+
+- **IPTV 组播**：以前只配置主 GEM 通道。现在按 OLT 下发的 IPv4 组播地址范围使用对应的 GEM；更新地址范围不再中断数据链路，PPPoE 封装的组播也按同一规则过滤。见 [#22](https://github.com/LeoooChen/PonWRT-TYFZA1/issues/22)。
+- **光链路恢复**：修复 XG-PON / XGS-PON 在恢复早期失败后丢失原有使能状态的问题。EPON 关闭硬件卸载时，即使清理失败，业务流量也保持走 CPU 转发。
+- **VLAN 转发**：修复流量卸载路径转发报文时未保留正确外层 VLAN 标签的问题。
+
+### 系统稳定性和管理
+
+- 修复 dnsmasq 重读 hosts 目录时的内存泄漏，以及 ubus 重连时的资源回收问题。
+- 加强 UBI 升级时对启动槽、镜像成员及卷容量的检查，校验工厂无线校准数据。修正 I²C 分频、USB 指示灯和外设初始化失败后的资源回收。
+- 完善 LuCI 的异步扫描和诊断信息。新安装的 uhttpd 脚本超时为 3600 秒。
+
+### 性能实测
+
+#### iperf3 单流吞吐
+
+Mac 通过 5 GHz Wi-Fi 6（160 MHz）连接 TYFZA1。iperf3 为**单流 20 秒测速**，取正式固件记录的最高接收端均值。
+
+| 协议 | 上行 · Mac → TYFZA1（Mbps） | 下行 · TYFZA1 → Mac（Mbps） |
+| :--- | ---: | ---: |
+| TCP | 1710.6 | 1766.2 |
+| UDP | 1920.5 | 1985.5 |
+
+#### LibreSpeed 测速
+
+下载 **1848 Mbps** · 上传 **1825 Mbps** · 延迟 **2.80 ms** · 抖动 **0.10 ms**
+
+<a href="https://raw.githubusercontent.com/LeoooChen/PonWRT-TYFZA1/main/assets/librespeed-0.9.0-beta.png"><img src="https://raw.githubusercontent.com/LeoooChen/PonWRT-TYFZA1/main/assets/librespeed-0.9.0-beta.png" width="360" alt="LibreSpeed：下载 1848 Mbps，上传 1825 Mbps，延迟 2.80 ms，抖动 0.10 ms"></a>
+
+### 已知问题
+
+- 本机发出的 IPv4 UDP 流量进入快速发送路径时，部分出站策略可能不生效。
+
+[查看自 v0.8.5-beta 以来的固件源码变更](https://github.com/LeoooChen/PonWRT-TYFZA1/compare/v0.8.5-beta...7ffbed1fdd49927fd82cb2e7e4c9ef6fa6d0573e)
+
 ## v0.8.5-beta
 
 - 新增 Client / STA 模式，支持连接上级 Wi-Fi，并可配合另一频段组成无线中继。

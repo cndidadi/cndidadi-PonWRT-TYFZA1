@@ -5,7 +5,7 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
 PORT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TREE=${1:?Usage: sync-overlay.sh /path/to/openwrt-checkout}
-PIN=79bc56cb7483bc716da07c369530b792631904b4
+PIN=$(python3 "$PORT/tools/project_paths.py" --field openwrt-commit)
 test "$(git -C "$TREE" rev-parse HEAD)" = "$PIN" || {
     echo "OpenWrt HEAD differs from sources.lock.json" >&2
     exit 1
@@ -19,6 +19,8 @@ mkdir -p "$TREE/package/tyfza1-pon-control"
 rsync -a --delete "$PORT/packages/tyfza1-pon-control/" "$TREE/package/tyfza1-pon-control/"
 mkdir -p "$TREE/package/tyfza1-storage"
 rsync -a --delete "$PORT/packages/tyfza1-storage/" "$TREE/package/tyfza1-storage/"
+cp "$PORT/host-patches/211-dnsmasq-ubus-lifetime.patch" \
+    "$TREE/package/network/services/dnsmasq/patches/211-dnsmasq-ubus-lifetime.patch"
 # hostapd patches apply to its unpacked source, not the OpenWrt tree root.
 cp "$PORT/host-patches/471-hostapd-acs-no-survey.patch" \
     "$TREE/package/network/services/hostapd/patches/471-hostapd-acs-no-survey.patch"
@@ -38,10 +40,18 @@ cp "$PORT/host-patches/131-iwinfo-ap-scan.patch" \
 cp "$PORT/host-patches/132-iwinfo-scan-timeout.patch" \
     "$TREE/package/network/utils/iwinfo/patches/132-iwinfo-scan-timeout.patch"
 mkdir -p "$TREE/package/system/rpcd/patches"
-cp "$PORT/host-patches/132-rpcd-scan-pause.patch" \
-    "$TREE/package/system/rpcd/patches/132-rpcd-scan-pause.patch"
+rm -f "$TREE/package/system/rpcd/patches/132-rpcd-scan-pause.patch"
 cp "$PORT/host-patches/133-rpcd-async-scan.patch" \
     "$TREE/package/system/rpcd/patches/133-rpcd-async-scan.patch"
+mkdir -p "$TREE/package/system/apk/patches" "$TREE/package/libs/uclient/patches"
+cp "$PORT/host-patches/192-apk-openwrt-mirror.patch" "$TREE/package/system/apk/patches/"
+cp "$PORT/host-patches/193-uclient-connect-message.patch" "$TREE/package/libs/uclient/patches/"
+# iperf3 GRO uses the per-stream blocking receive worker, like ordinary UDP.
+if [ -d "$TREE/feeds/packages/net/iperf3" ]; then
+    mkdir -p "$TREE/feeds/packages/net/iperf3/patches"
+    cp "$PORT/../tools/iperf-pon/iperf3-gro-blocking.patch" \
+        "$TREE/feeds/packages/net/iperf3/patches/900-gro-blocking.patch"
+fi
 if [ -d "$TREE/feeds/luci/modules/luci-mod-status" ]; then
     sh "$PORT/scripts/apply-luci-patches.sh" "$TREE"
 fi
@@ -58,11 +68,11 @@ printf 'CONFIG_VERSION_REPO="https://downloads.openwrt.org/snapshots"\nCONFIG_SI
 # Keep the common plugin dependencies in existing and custom build configs.
 while IFS= read -r setting; do
     case "$setting" in
-        CONFIG_PACKAGE_*=y)
-            option=${setting%%=*}
-            sed -i "/^$option=/d; /^# $option is not set$/d" "$TREE/.config"
-            printf '%s\n' "$setting" >> "$TREE/.config"
-            ;;
+        CONFIG_PACKAGE_*=y) option=${setting%%=*} ;;
+        '# CONFIG_PACKAGE_'*' is not set') option=${setting#\# }; option=${option%% *} ;;
+        *) continue ;;
     esac
+    sed -i "/^$option=/d; /^# $option is not set$/d" "$TREE/.config"
+    printf '%s\n' "$setting" >> "$TREE/.config"
 done < "$PORT/configs/tyfza1-compat.config"
 echo "Applied RTL9617C overlay to $TREE at $PIN"

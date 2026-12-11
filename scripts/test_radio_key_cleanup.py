@@ -30,6 +30,7 @@ static void rtl_ax_store32(u8 *p,u32 v){memcpy(p,&v,4);}
 #define RTL_AX_H2C_CMD 0
 #define RTL_AX_H2C_DATA 1
 #define HZ 100
+#define WRITE_ONCE(v,x) ((v)=(x))
 #define WLAN_CIPHER_SUITE_CCMP 4
 #define IEEE80211_KEY_FLAG_PAIRWISE BIT(0)
 #define IEEE80211_KEY_FLAG_SW_MGMT_TX BIT(4)
@@ -55,6 +56,7 @@ struct rtl_ax_ap {unsigned traffic_peer;struct rtl_ax_security_role security_rol
  bool sta_role,sta_associated;int io;
  bool security_ids[128],security_deleting[128],security_aborting[128];u8 security_unlink[128];
  int tx,rx,cleanup_work;unsigned keys_installed,keys_removed,keys_aborted;int key_result;
+ struct {bool short_wd;}tx_ba[128];
  struct {bool valid;unsigned macid;} rx_ba[8];
  struct {u8 self[6],peer[6];unsigned aid;bool pending,client,mesh;} retired_stations[128];
  bool ra_registered[128],ra_pending[128],station_ids[128],preload_peers[128];unsigned station_removed;
@@ -73,6 +75,7 @@ static unsigned find_first_zero_bit(bool *p,unsigned n){unsigned i;for(i=0;i<n&&
 static bool rtl_ax_tx_key_pending(int tx,unsigned index){(void)tx;assert(index<128);return fail(FLUSH)!=0;}
 static int rtl_ax_tx_flush_key(int tx,unsigned index){(void)tx;assert(index<128);return fail(FLUSH);}
 static int rtl_ax_tx_ni_retire_peer(int tx,unsigned id){(void)tx;assert(id<128);return fail(RETIRE);}
+#define rtl_ax_tx_ni_retire_key rtl_ax_tx_ni_retire_peer
 static void rtl_ax_rx_key(int rx,unsigned id,struct ieee80211_key_conf *key){(void)rx;(void)id;(void)key;}
 static void rtl_ax_offload_ready(void *r){(void)r;offload_ready++;}
 static void wiphy_delayed_work_queue(void *w,int *work,unsigned delay){(void)w;(void)work;assert(delay==HZ);queued++;}
@@ -109,6 +112,8 @@ static int rtl_ax_command(struct rtl_ax_ap *r,unsigned q,unsigned cat,unsigned c
  const u8 *data,unsigned len,bool done){return rtl_ax_command_flags(r,q,cat,cls,fn,data,len,false,done);}
 static int rtl_ax_drop_station(struct rtl_ax_ap *r,unsigned id,unsigned tid){(void)r;(void)id;(void)tid;return 0;}
 static int rtl_ax_rx_ba_remove(struct rtl_ax_ap *r,unsigned i){r->rx_ba[i].valid=false;return 0;}
+static void rtl_ax_station_short_wd(u8 *out,bool enable,unsigned density)
+{(void)out;(void)enable;(void)density;assert(0);}
 static void rtl_ax_peer_cam(u8 *out,unsigned id,const u8 *self,const u8 *peer,unsigned aid,bool valid){
  (void)out;(void)id;(void)self;(void)peer;(void)aid;(void)valid;}
 static void rtl_ax_tx_peer_preload(int tx,unsigned id,bool enable){(void)tx;(void)id;(void)enable;}
@@ -159,6 +164,15 @@ int main(void){
 '''
 install_tests = r'''
 static void install_tests(void){
+ {
+  reset();struct rtl_ax_ap r={};struct ieee80211_hw hw={&r,0};
+  struct ieee80211_sta sta={{{7}}};struct ieee80211_vif ap={};
+  struct ieee80211_key_conf key=new_key(0,true);
+  fault=RETIRE;failures=1;
+  assert(rtl_ax_set_key(&hw,SET_KEY,&ap,&sta,&key)==-ETIMEDOUT&&!r.security_ids[0]);
+  key.cipher=0;assert(rtl_ax_set_key(&hw,SET_KEY,&ap,&sta,&key)==1);
+  r.security_unlink[1]=8;assert(rtl_ax_set_key(&hw,SET_KEY,&ap,&sta,&key)==-EBUSY);
+ }
  for(unsigned n=0;n<4;n++){
   reset();struct rtl_ax_ap r={};struct ieee80211_hw hw={&r,0};
   struct ieee80211_sta first={{{7}}},second={{{8}}};

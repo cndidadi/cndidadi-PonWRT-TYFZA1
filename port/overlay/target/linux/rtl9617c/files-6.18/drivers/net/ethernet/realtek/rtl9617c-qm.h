@@ -10,16 +10,10 @@
 #include "rtl9617c-qm-deepq.h"
 #include "rtl9617c-wifi-format.h"
 
-#define RTL_QM_RING_BYTES 1024
-#define RTL_QM_COMMAND_BYTES 8
 #define RTL_QM_VOQS 8
-#define RTL_QM_BUFFERS_PER_EQ 256
-#define RTL_QM_BUFFERS (2 * RTL_QM_BUFFERS_PER_EQ)
 #define RTL_QM_MEMORY_BYTES (RTL_QM_RING_BYTES * RTL_QM_VOQS + RTL_QM_BUFFERS * RTL_QM_BUFFER_BYTES)
 #define RTL_QM_PE_EQ 6
-#define RTL_QM_PE_POOLS 2
 #define RTL_QM_PE_BUFFERS RTL9617C_WIFI_BUFFERS
-#define RTL_QM_PE_BID_START RTL9617C_WIFI_BID_START
 #define RTL_QM_PE_CHUNK_BUFFERS 1024
 #define RTL_QM_PE_CHUNKS ((RTL_QM_PE_BUFFERS + RTL_QM_PE_CHUNK_BUFFERS - 1) / RTL_QM_PE_CHUNK_BUFFERS)
 
@@ -34,6 +28,8 @@ struct rtl_qm_rx {
 	dma_addr_t ring_dma;
 	void *deepq_memory;
 	dma_addr_t deepq_dma;
+	void *lan_dq_memory;
+	dma_addr_t lan_dq_dma;
 	void *wifi_memory[RTL_QM_PE_POOLS][RTL_QM_PE_CHUNKS];
 	dma_addr_t wifi_dma[RTL_QM_PE_POOLS][RTL_QM_PE_CHUNKS];
 	void *wifi_epp[RTL_QM_PE_POOLS];
